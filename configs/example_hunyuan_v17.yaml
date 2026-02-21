@@ -1,0 +1,102 @@
+port: 2356
+save_video: true
+seed: 0
+
+# v17 changes vs v16:
+#   - guidance_scale: 3.5  (was 7.5: CFG explosion → x0_pred_img all-black at any σ)
+#   - white_background: false  (black bg matches Hunyuan's dark-background predictions;
+#                                white bg caused 1.0 gradient everywhere → killed opacity)
+#   - bg_aug_ratio: 0.0  (consistent black bg; random bg made latent encoding inconsistent)
+#   - opacity_reset_interval: 10000  (was 300: reset killed structure before SDS rebuilt it)
+#
+# Diagnosis from v16 visualizations:
+#   - CFG=7.5 → velocity explosion → x0_pred_latents out of range → decode clamps to 0 (black)
+#   - White bg + dark x0_pred → grad=1.0 at background → optimizer made all Gaussians transparent
+#   - Low σ: x0_pred ≈ input → near-zero gradient (which is OK, warmup handles this)
+#   - Opacity reset at iter 300/600 destroyed initial structure; grad too weak to rebuild
+
+PipelineParams:
+  convert_SHs_python: False
+
+ModelParams:
+  workspace: viking_axe_hunyuan_v17
+  sh_degree: 0
+  white_background: false   # BLACK background: Hunyuan predicts dark bg → zero background gradient
+  bg_aug_ratio: 0.0         # consistent background; no random color confusion
+
+GuidanceParams:
+  guidance: "Hunyuan"
+  model_key: 'hunyuanvideo-community/HunyuanImage-2.1-Diffusers'
+
+  text: 'Viking axe, fantasy, weapon, blender, 8k, HDR.'
+  negative: 'unrealistic, blurry, low quality, out of focus, ugly, low contrast, dull, low-resolution, oversaturation.'
+
+  use_distilled: false
+
+  fp16: true
+  vram_O: false
+
+  sds: true
+  perpneg: false
+  C_batch_size: 1
+
+  t_range: [0.02, 0.5]
+  max_t_range: 0.98
+
+  # 3.5 is the Hunyuan-recommended CFG; 7.5 caused velocity explosion (all-black x0_pred)
+  guidance_scale: 3.5
+  lambda_guidance: 1.0
+
+  noise_seed: 0
+  vis_interval: 50
+
+  denoise_guidance_scale: 1.0
+  delta_t: 25
+  delta_t_start: 100
+  annealing_intervals: false
+  xs_delta_t: 200
+  xs_inv_steps: 5
+  xs_eta: 0.0
+
+GenerateCamParams:
+  init_shape: 'pointe'
+  init_prompt: 'An axe.'
+  use_pointe_rgb: true
+  init_num_pts: 100_000
+  phi_range: [-180, 180]
+  max_phi_range: [-180, 180]
+  rand_cam_gamma: 1.
+
+  theta_range: [45, 105]
+  max_theta_range: [45, 105]
+
+  radius_range: [5.2, 5.5]
+  max_radius_range: [3.5, 5.0]
+  default_radius: 3.5
+
+  default_fovy: 0.55
+  fovy_range: [0.32, 0.60]
+  max_fovy_range: [0.16, 0.60]
+
+OptimizationParams:
+  iterations: 1000
+  save_process: true
+  pro_frames_num: 50
+  pro_render_45: False
+  warmup_iter: 500
+
+  as_latent_ratio: 0.0
+  geo_iter: 0
+  densify_from_iter: 100
+  densify_until_iter: 900
+  percent_dense: 0.003
+  densify_grad_threshold: 0.0003
+  min_opacity: 0.003
+  densification_interval: 50
+  opacity_reset_interval: 10000  # disabled: reset kills structure, SDS too weak to rebuild
+  progressive_view_iter: 500
+
+  scale_up_cameras_iter: 500
+  fovy_scale_up_factor: [0.75, 1.1]
+  phi_scale_up_factor: 1.5
+  grad_clip: 1.0

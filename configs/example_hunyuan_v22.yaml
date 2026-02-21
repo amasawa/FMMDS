@@ -1,0 +1,100 @@
+port: 2356
+save_video: true
+seed: 0
+
+# v22 changes vs v21:
+#   - lambda_guidance: 25.0  (25x stronger than v21's 1.0)
+#     Analysis: image-space gradient (|grad|=0.005-0.018) is ~30x smaller than
+#     SD's effective latent gradient. With lambda=25, per-pixel grad ≈ 0.125-0.45,
+#     comparable to SD's latent gradient flowing through 8x encoder backward.
+#   - densify_grad_threshold: 0.00075  (back to SD default; v21 used same but grad was too small)
+#   - densification_interval: 100  (SD default)
+#   - iterations: 3000  (more time to grow Gaussians)
+#   - Unchanged: image-space SDS (no encoder backward), bf16, t_range=[0.02, 0.5]
+
+PipelineParams:
+  convert_SHs_python: False
+
+ModelParams:
+  workspace: viking_axe_hunyuan_v22
+  sh_degree: 0
+  _white_background: false
+  bg_aug_ratio: 0.0
+
+GuidanceParams:
+  guidance: "Hunyuan"
+  model_key: 'hunyuanvideo-community/HunyuanImage-2.1-Diffusers'
+
+  text: 'Viking axe, fantasy, weapon, blender, 8k, HDR.'
+  negative: 'unrealistic, blurry, low quality, out of focus, ugly, low contrast, dull, low-resolution, oversaturation.'
+
+  use_distilled: false
+
+  fp16: false
+  bf16: true    # bfloat16: avoids fp16 NaN overflow in 17B DiT
+
+  sds: true
+  perpneg: false
+  C_batch_size: 1
+
+  # Image-space SDS: x0_pred = decode(z_t - σ*v_guided), grad = (pred_rgb - x0_pred_img)
+  # t_range: same as SD; x0_pred is most reliable at low-to-mid σ
+  t_range: [0.02, 0.5]
+  max_t_range: 0.98
+
+  guidance_scale: 3.5
+  lambda_guidance: 25.0   # 25x stronger: per-pixel |grad| ≈ 0.125-0.45 ≈ SD latent gradient
+
+  noise_seed: 0
+  vis_interval: 100
+
+  denoise_guidance_scale: 1.0
+  delta_t: 25
+  delta_t_start: 100
+  annealing_intervals: false
+  xs_delta_t: 200
+  xs_inv_steps: 5
+  xs_eta: 0.0
+
+GenerateCamParams:
+  init_shape: 'pointe'
+  init_prompt: 'An axe.'
+  use_pointe_rgb: true
+  init_num_pts: 100_000
+  phi_range: [-180, 180]
+  max_phi_range: [-180, 180]
+  rand_cam_gamma: 1.
+
+  theta_range: [45, 105]
+  max_theta_range: [45, 105]
+
+  radius_range: [5.2, 5.5]
+  max_radius_range: [3.5, 5.0]
+  default_radius: 3.5
+
+  default_fovy: 0.55
+  fovy_range: [0.32, 0.60]
+  max_fovy_range: [0.16, 0.60]
+
+OptimizationParams:
+  iterations: 3000
+  save_process: true
+  pro_frames_num: 50
+  pro_render_45: False
+  warmup_iter: 500
+
+  as_latent_ratio: 0.0
+  geo_iter: 0
+  densify_from_iter: 100
+  densify_until_iter: 2500
+  percent_dense: 0.003
+  densify_grad_threshold: 0.00075  # SD default; should work now that lambda_guidance=25
+  min_opacity: 0.005
+  densification_interval: 100      # SD default
+  opacity_reset_interval: 300      # periodic reset: removes floaters
+  progressive_view_iter: 500
+
+  scale_up_cameras_iter: 500
+  fovy_scale_up_factor: [0.75, 1.1]
+  phi_scale_up_factor: 1.5
+  grad_clip: 1.0

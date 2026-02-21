@@ -108,25 +108,41 @@ def get_pos_neg_text_embeddings(embeddings, azimuth_val, opt):
 
 def prepare_embeddings(guidance_opt, guidance):
     embeddings = {}
-    # text embeddings (stable-diffusion) and (IF)
-    embeddings['default'] = guidance.get_text_embeds([guidance_opt.text])
-    embeddings['uncond'] = guidance.get_text_embeds([guidance_opt.negative])
-
-    for d in ['front', 'side', 'back']:
-        embeddings[d] = guidance.get_text_embeds([f"{guidance_opt.text}, {d} view"])
-    embeddings['inverse_text'] = guidance.get_text_embeds(guidance_opt.inverse_text)
+    if guidance_opt.guidance == "Hunyuan":
+        # Hunyuan uses complex dual-encoder embeddings (Qwen + ByT5).
+        # Directional conditioning (front/side/back) and linear interpolation
+        # are not supported; only default cond and uncond are prepared.
+        embeddings['default'] = guidance.get_text_embeds([guidance_opt.text])
+        embeddings['uncond'] = guidance.get_text_embeds(
+            [guidance_opt.negative] if guidance_opt.negative else ['']
+        )
+    else:
+        # text embeddings (stable-diffusion) and (IF)
+        embeddings['default'] = guidance.get_text_embeds([guidance_opt.text])
+        embeddings['uncond'] = guidance.get_text_embeds([guidance_opt.negative])
+        for d in ['front', 'side', 'back']:
+            embeddings[d] = guidance.get_text_embeds([f"{guidance_opt.text}, {d} view"])
+        embeddings['inverse_text'] = guidance.get_text_embeds(guidance_opt.inverse_text)
     return embeddings
 
 def guidance_setup(guidance_opt):
     if guidance_opt.guidance=="SD":
         from guidance.sd_utils import StableDiffusion
-        guidance = StableDiffusion(guidance_opt.g_device, guidance_opt.fp16, guidance_opt.vram_O, 
-                                   guidance_opt.t_range, guidance_opt.max_t_range, 
-                                   num_train_timesteps=guidance_opt.num_train_timesteps, 
+        guidance = StableDiffusion(guidance_opt.g_device, guidance_opt.fp16, guidance_opt.vram_O,
+                                   guidance_opt.t_range, guidance_opt.max_t_range,
+                                   num_train_timesteps=guidance_opt.num_train_timesteps,
                                    ddim_inv=guidance_opt.ddim_inv,
                                    textual_inversion_path = guidance_opt.textual_inversion_path,
                                    LoRA_path = guidance_opt.LoRA_path,
                                    guidance_opt=guidance_opt)
+    elif guidance_opt.guidance == "Hunyuan":
+        from guidance.hunyuan_utils import HunyuanGuidance
+        guidance = HunyuanGuidance(
+            guidance_opt.g_device, guidance_opt.fp16, guidance_opt.vram_O,
+            guidance_opt.t_range, guidance_opt.max_t_range,
+            num_train_timesteps=guidance_opt.num_train_timesteps,
+            guidance_opt=guidance_opt,
+        )
     else:
         raise ValueError(f'{guidance_opt.guidance} not supported.')
     if guidance is not None:
@@ -235,52 +251,25 @@ def training(dataset, opt, pipe, gcams, guidance_opt, testing_iterations, saving
         alphas = []
         scales = []
 
-        text_z_inverse =torch.cat([embeddings['uncond'],embeddings['inverse_text']], dim=0)
+        # For SD: build inverse text embeddings once (used by ISM / add_noise_with_cfg)
+        # For Hunyuan: ISM is not supported, so skip this
+        if guidance_opt.guidance != "Hunyuan":
+            text_z_inverse = torch.cat([embeddings['uncond'], embeddings['inverse_text']], dim=0)
 
         for i in range(C_batch_size):
             try:
-                viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))            
+                viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
             except:
                 viewpoint_stack = scene.getRandTrainCameras().copy()
                 viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
-                
-            #pred text_z
-            azimuth = viewpoint_cam.delta_azimuth
-            text_z = [embeddings['uncond']]
-
-
-            if guidance_opt.perpneg:
-                text_z_comp, weights = adjust_text_embeddings(embeddings, azimuth, guidance_opt)
-                text_z.append(text_z_comp)
-                weights_.append(weights)
-
-            else:                
-                if azimuth >= -90 and azimuth < 90:
-                    if azimuth >= 0:
-                        r = 1 - azimuth / 90
-                    else:
-                        r = 1 + azimuth / 90
-                    start_z = embeddings['front']
-                    end_z = embeddings['side']
-                else:
-                    if azimuth >= 0:
-                        r = 1 - (azimuth - 90) / 90
-                    else:
-                        r = 1 + (azimuth + 90) / 90
-                    start_z = embeddings['side']
-                    end_z = embeddings['back']
-                text_z.append(r * start_z + (1 - r) * end_z)
-
-            text_z = torch.cat(text_z, dim=0)
-            text_z_.append(text_z)
 
             # Render
             if (iteration - 1) == debug_from:
                 pipe.debug = True
-            render_pkg = render(viewpoint_cam, gaussians, pipe, background, 
-                                sh_deg_aug_ratio = dataset.sh_deg_aug_ratio, 
-                                bg_aug_ratio = dataset.bg_aug_ratio, 
-                                shs_aug_ratio = dataset.shs_aug_ratio, 
+            render_pkg = render(viewpoint_cam, gaussians, pipe, background,
+                                sh_deg_aug_ratio = dataset.sh_deg_aug_ratio,
+                                bg_aug_ratio = dataset.bg_aug_ratio,
+                                shs_aug_ratio = dataset.shs_aug_ratio,
                                 scale_aug_ratio = dataset.scale_aug_ratio)
             image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
             depth, alpha = render_pkg["depth"], render_pkg["alpha"]
@@ -290,6 +279,36 @@ def training(dataset, opt, pipe, gcams, guidance_opt, testing_iterations, saving
             depths.append(depth)
             alphas.append(alpha)
             viewpoint_cams.append(viewpoint_cams)
+
+            # Build per-camera text embeddings (SD only)
+            # Hunyuan does not support directional / perpneg conditioning
+            if guidance_opt.guidance != "Hunyuan":
+                azimuth = viewpoint_cam.delta_azimuth
+                text_z = [embeddings['uncond']]
+
+                if guidance_opt.perpneg:
+                    text_z_comp, weights = adjust_text_embeddings(embeddings, azimuth, guidance_opt)
+                    text_z.append(text_z_comp)
+                    weights_.append(weights)
+                else:
+                    if azimuth >= -90 and azimuth < 90:
+                        if azimuth >= 0:
+                            r = 1 - azimuth / 90
+                        else:
+                            r = 1 + azimuth / 90
+                        start_z = embeddings['front']
+                        end_z = embeddings['side']
+                    else:
+                        if azimuth >= 0:
+                            r = 1 - (azimuth - 90) / 90
+                        else:
+                            r = 1 + (azimuth + 90) / 90
+                        start_z = embeddings['side']
+                        end_z = embeddings['back']
+                    text_z.append(r * start_z + (1 - r) * end_z)
+
+                text_z = torch.cat(text_z, dim=0)
+                text_z_.append(text_z)
 
         images = torch.stack(images, dim=0)
         depths = torch.stack(depths, dim=0)
@@ -303,29 +322,51 @@ def training(dataset, opt, pipe, gcams, guidance_opt, testing_iterations, saving
             _aslatent=True
         if iteration > opt.use_control_net_iter and (random.random() < guidance_opt.controlnet_ratio):
                 use_control_net = True
-        if guidance_opt.perpneg:
-            loss = guidance.train_step_perpneg(torch.stack(text_z_, dim=1), images, 
+
+        if guidance_opt.guidance == "Hunyuan":
+            # Hunyuan: pass (uncond_dict, cond_dict) tuple; no ISM / perpneg / ControlNet
+            text_z_pair = (embeddings['uncond'], embeddings['default'])
+            if guidance_opt.perpneg:
+                loss = guidance.train_step_perpneg(text_z_pair, images,
+                                                   pred_depth=depths, pred_alpha=alphas,
+                                                   grad_scale=guidance_opt.lambda_guidance,
+                                                   save_folder=save_folder, iteration=iteration,
+                                                   warm_up_rate=warm_up_rate,
+                                                   resolution=(gcams.image_h, gcams.image_w),
+                                                   guidance_opt=guidance_opt, as_latent=_aslatent)
+            else:
+                loss = guidance.train_step(text_z_pair, images,
+                                           pred_depth=depths, pred_alpha=alphas,
+                                           grad_scale=guidance_opt.lambda_guidance,
+                                           save_folder=save_folder, iteration=iteration,
+                                           warm_up_rate=warm_up_rate,
+                                           resolution=(gcams.image_h, gcams.image_w),
+                                           guidance_opt=guidance_opt, as_latent=_aslatent)
+        elif guidance_opt.perpneg:
+            loss = guidance.train_step_perpneg(torch.stack(text_z_, dim=1), images,
                                                 pred_depth=depths, pred_alpha=alphas,
                                                 grad_scale=guidance_opt.lambda_guidance,
-                                                use_control_net = use_control_net ,save_folder = save_folder,  iteration = iteration, warm_up_rate=warm_up_rate, 
+                                                use_control_net = use_control_net, save_folder = save_folder, iteration = iteration, warm_up_rate=warm_up_rate,
                                                 weights = torch.stack(weights_, dim=1), resolution=(gcams.image_h, gcams.image_w),
-                                                guidance_opt=guidance_opt,as_latent=_aslatent, embedding_inverse = text_z_inverse)
+                                                guidance_opt=guidance_opt, as_latent=_aslatent, embedding_inverse = text_z_inverse)
         else:
-            loss = guidance.train_step(torch.stack(text_z_, dim=1), images, 
+            loss = guidance.train_step(torch.stack(text_z_, dim=1), images,
                                     pred_depth=depths, pred_alpha=alphas,
                                     grad_scale=guidance_opt.lambda_guidance,
-                                    use_control_net = use_control_net ,save_folder = save_folder,  iteration = iteration, warm_up_rate=warm_up_rate, 
+                                    use_control_net = use_control_net, save_folder = save_folder, iteration = iteration, warm_up_rate=warm_up_rate,
                                     resolution=(gcams.image_h, gcams.image_w),
-                                    guidance_opt=guidance_opt,as_latent=_aslatent, embedding_inverse = text_z_inverse)
-            #raise ValueError(f'original version not supported.')
+                                    guidance_opt=guidance_opt, as_latent=_aslatent, embedding_inverse = text_z_inverse)
         scales = torch.stack(scales, dim=0)
 
-        loss_scale = torch.mean(scales,dim=-1).mean()
-        loss_tv = tv_loss(images) + tv_loss(depths) 
+        loss_scale = torch.nan_to_num(torch.mean(scales,dim=-1).mean(), nan=0.0, posinf=0.0, neginf=0.0)
+        loss_tv = tv_loss(images) + tv_loss(depths)
         # loss_bin = torch.mean(torch.min(alphas - 0.0001, 1 - alphas))
 
         loss = loss + opt.lambda_tv * loss_tv + opt.lambda_scale * loss_scale #opt.lambda_tv * loss_tv + opt.lambda_bin * loss_bin + opt.lambda_scale * loss_scale +
-        loss.backward()
+        if torch.isnan(loss) or torch.isinf(loss):
+            gaussians.optimizer.zero_grad(set_to_none=True)
+        else:
+            loss.backward()
         iter_end.record()
 
         with torch.no_grad():
@@ -364,13 +405,17 @@ def training(dataset, opt, pipe, gcams, guidance_opt, testing_iterations, saving
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold)
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, getattr(opt, 'min_opacity', 0.005), scene.cameras_extent, size_threshold)
                 
                 if iteration % opt.opacity_reset_interval == 0: #or (dataset._white_background and iteration == opt.densify_from_iter)
                     gaussians.reset_opacity()
 
             # Optimizer step
             if iteration < opt.iterations:
+                if opt.grad_clip > 0:
+                    params = [pg['params'] for pg in gaussians.optimizer.param_groups]
+                    params_flat = [p for group in params for p in group]
+                    torch.nn.utils.clip_grad_norm_(params_flat, opt.grad_clip)
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
@@ -379,7 +424,7 @@ def training(dataset, opt, pipe, gcams, guidance_opt, testing_iterations, saving
                 torch.save((gaussians.capture(), iteration), scene._model_path + "/chkpnt" + str(iteration) + ".pth")
 
     if opt.save_process:
-        imageio.mimwrite(os.path.join(save_folder_proc, "video_rgb.mp4"), pro_img_frames, fps=30, quality=8)
+        imageio.mimwrite(os.path.join(save_folder_proc, "video_rgb.mp4"), pro_img_frames, fps=30, codec='libx264')
 
 
 
@@ -468,9 +513,9 @@ def video_inference(iteration, scene : Scene, renderFunc, renderArgs):
             img_frames.append(image)    
             #save_image(image,os.path.join(save_folder,"lora_view_{}.jpg".format(viewpoint.uid)))   
         # Img to Numpy
-        imageio.mimwrite(os.path.join(save_folder, "video_rgb_{}.mp4".format(iteration)), img_frames, fps=30, quality=8)
+        imageio.mimwrite(os.path.join(save_folder, "video_rgb_{}.mp4".format(iteration)), img_frames, fps=30, codec='libx264')
         if len(depth_frames) > 0:
-            imageio.mimwrite(os.path.join(save_folder, "video_depth_{}.mp4".format(iteration)), depth_frames, fps=30, quality=8)
+            imageio.mimwrite(os.path.join(save_folder, "video_depth_{}.mp4".format(iteration)), depth_frames, fps=30, codec='libx264')
         print("\n[ITER {}] Video Save Done!".format(iteration))
     torch.cuda.empty_cache()
 

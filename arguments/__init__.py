@@ -72,12 +72,14 @@ class GuidanceParams(ParamGroup):
         
         self.vram_O = False
         self.fp16 = True
+        self.bf16 = False  # bfloat16: preferred for large models (Hunyuan); avoids fp16 overflow NaN
         self.hf_key = None
         self.t_range = [0.02, 0.5]     
         self.max_t_range = 0.98
         
         self.scheduler_type = 'DDIM'
-        self.num_train_timesteps = None 
+        self.num_train_timesteps = None
+        self.use_distilled = False  # Hunyuan: False=base model+external CFG, True=distilled model
 
         self.sds = False
         self.fix_noise = False
@@ -199,6 +201,7 @@ class OptimizationParams(ParamGroup):
         self.scale_up_factor = 0.95
         self.fovy_scale_up_factor = [0.75, 1.1]
         self.phi_scale_up_factor = 1.5
+        self.grad_clip = 0.0  # gradient clipping max norm (0 = disabled)
         super().__init__(parser, "Optimization Parameters")
 
 
